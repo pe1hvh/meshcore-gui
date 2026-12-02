@@ -25,7 +25,7 @@ from typing import Any, Dict, List
 # ==============================================================================
 
 
-VERSION: str = "1.27.0"
+VERSION: str = "1.28.0"
 
 
 # ==============================================================================
@@ -651,3 +651,29 @@ CHANNEL_SORT_MODE_DEFAULT: str = "index"
 # days per category (v1.26.0, ``0`` = keep forever) decides which
 # messages are expired.
 BBS_PURGE_INTERVAL: float = 300.0
+
+# ── BBS sync protocol X3 (v1.28.0) ──────────────────────────────────────
+# X3 sends the data parts of a sync session as CLI_DATA DMs without ACK,
+# one part per interval, newest records first (see services/bbs_service.py,
+# section "Sync protocol X3").  These settings apply to the whole node.
+
+# Seconds between two X3 data parts sent by this node (all sessions
+# together).  meshcore-open assumes 3.0 s when it decides that a round is
+# over: with a longer interval the app asks for missing parts too early,
+# which costs only extra airtime.  To be calibrated on the real mesh.
+SYNC_PART_INTERVAL: float = 3.0
+
+# Seconds an X3 session is kept after its last data part (or its creation,
+# or the last !xr); an !xr after that gets "X3|<tag>|gone".
+SYNC_SESSION_TTL: float = 600.0
+
+# Maximum estimated airtime in seconds of X3 data parts sent in any hour.
+# The band in use (869.40-869.65 MHz) has a 10% duty cycle: 360 s transmit
+# time per hour for this node, shared with all other traffic (bot replies,
+# DMs, adverts).  180 s is half of that.  Above the budget parts wait.
+SYNC_AIRTIME_BUDGET_S: float = 180.0
+
+# Maximum number of message records in one X3 session (!xs).  More records
+# give "more = 1" in the header; the app then asks for the older ones.
+# The !x reply keeps the board's sync_limit (BBS settings).
+SYNC_X3_LIMIT: int = 50

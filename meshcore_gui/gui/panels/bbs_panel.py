@@ -3,7 +3,7 @@
 import re
 from typing import Callable, Dict, List, Optional, Tuple
 
-from nicegui import ui
+from nicegui import run, ui
 
 from meshcore_gui.config import debug_print
 from meshcore_gui.services.bbs_config_store import (
@@ -420,20 +420,26 @@ class BbsSettingsPage:
     (v1.26.0), a collapsible Advanced section for regions and
     allowed keys, and a collapsible Sync section for the sync and reply
     delivery settings (v1.27.0).  There is no board creation or deletion
-    UI.
+    UI.  Since v1.28.0 a collapsible Reset section holds the emergency
+    reset of the BBS (``BbsService.reset``); it is shown only when a
+    service is given.
 
     Args:
         shared:       SharedData instance (for device channel list).
         config_store: BbsConfigStore instance.
+        service:      BbsService for the Reset section (v1.28.0);
+                      ``None`` hides that section.
     """
 
     def __init__(
         self,
         shared: SharedDataReadAndLookup,
         config_store: BbsConfigStore,
+        service: Optional[BbsService] = None,
     ) -> None:
         self._shared = shared
         self._config_store = config_store
+        self._service = service
         self._device_channels: List[Dict] = []
         self._container = None
 
@@ -575,6 +581,78 @@ class BbsSettingsPage:
             self._rebuild()
 
         ui.button('Save', on_click=_save).props('no-caps').classes('text-xs mt-2')
+
+        if self._service is not None:
+            self._render_reset_section()
+
+    # ------------------------------------------------------------------
+    # Reset (v1.28.0) — GUI only, no mesh command reaches BbsService.reset
+    # ------------------------------------------------------------------
+
+    def _render_reset_section(self) -> None:
+        """Render the collapsed Reset section with the Reset BBS button."""
+        with ui.expansion('Reset', value=False).classes('w-full mt-2').props('dense'):
+            ui.label(
+                'Emergency: empty the BBS instead of deleting messages one by one'
+            ).classes('text-xs text-gray-500 pb-1')
+            ui.button(
+                'Reset BBS', on_click=self._open_reset_dialog,
+            ).props('no-caps').classes('text-xs')
+
+    def _open_reset_dialog(self) -> None:
+        """Ask for confirmation, then export and reset the BBS."""
+        count = self._service.count_messages()
+        with ui.dialog() as dialog, ui.card().classes('w-96'):
+            ui.label('Reset BBS?').classes('font-bold text-lg')
+            ui.label(
+                f'All {count} messages will be removed and numbering restarts at #1.'
+            ).classes('text-sm')
+            ui.label(
+                'All clients discard their copy on their next sync.'
+            ).classes('text-sm')
+            ui.label(
+                'An export of all messages is written first.'
+            ).classes('text-xs text-gray-500')
+
+            with ui.row().classes('w-full justify-end gap-2 mt-4'):
+                ui.button('Cancel', on_click=dialog.close).props('flat')
+
+                async def confirm_reset() -> None:
+                    dialog.close()
+                    try:
+                        removed, path = await run.io_bound(self._service.reset)
+                    except Exception as exc:  # pylint: disable=broad-except
+                        debug_print(f'BBS settings: reset failed: {exc}')
+                        ui.notify(f'Reset failed: {exc}', type='negative')
+                        return
+                    self._show_reset_result(removed, str(path))
+
+                ui.button('Reset', on_click=confirm_reset).classes(
+                    'bg-blue-500 text-white'
+                )
+
+        dialog.open()
+
+    @staticmethod
+    def _show_reset_result(removed: int, path: str) -> None:
+        """Show the outcome of a reset with the path of the export.
+
+        Args:
+            removed: Number of messages removed.
+            path:    Path of the JSON export.
+        """
+        with ui.dialog() as dialog, ui.card().classes('w-96'):
+            ui.label('BBS reset').classes('font-bold text-lg')
+            ui.label(f'{removed} message(s) removed.').classes('text-sm')
+            ui.label('Export:').classes('text-xs text-gray-500')
+            ui.label(path).classes('text-xs break-all')
+
+            with ui.row().classes('w-full justify-end gap-2 mt-4'):
+                ui.button('OK', on_click=dialog.close).classes(
+                    'bg-blue-500 text-white'
+                )
+
+        dialog.open()
 
     # ------------------------------------------------------------------
     # Sync settings (v1.27.0)

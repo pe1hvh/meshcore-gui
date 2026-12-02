@@ -1249,6 +1249,10 @@ Retain:      48 hours
   Flood after attempts        2
   Flood wait (s)             30
   Wait factor               1.2
+
+▶ Reset
+  Emergency: empty the BBS instead of deleting messages one by one
+  [Reset BBS]
 ```
 
 - **Channels** — check all channels whose participants should have access to the BBS. Multiple channels can be selected.
@@ -1264,6 +1268,7 @@ Retain:      48 hours
   - *Wait factor* (1.0–3.0, default 1.2): ACK wait = the firmware's suggested timeout × this factor.
 
   An app reads the four delivery values with `!h x` (see below) and waits accordingly.
+- **Reset** (v1.28.0) — empties the BBS for an emergency; see *Reset (emergency)* below.
 
 #### Command syntax
 
@@ -1281,6 +1286,8 @@ Retain:      48 hours
 | `!s <region> <cat> <query>` | Search with region filter |
 | `!h` | Show help and abbreviation table |
 | `!h x` | Help plus a third line `X\|a=3,f=2,w=30,k=1.2` with the delivery settings (for apps, v1.27.0) |
+
+The app commands `!x` (sync X1/X2) and `!xs` / `!xr` (sync X3, see below) are used by the BBS client in the meshcore-open app, not typed by hand.
 
 Category abbreviations are computed automatically as the shortest unique prefix within the configured list. Example with `URGENT, MEDICAL, LOGISTICS, STATUS, GENERAL`:
 
@@ -1329,6 +1336,35 @@ With regions configured a line `Regions: ...` follows the command line.
 A DM text is limited to 160 bytes; a longer help text arrives as several DMs,
 each sent after the previous one is acknowledged (same as a long `!r` reply).
 
+#### Sync protocol X3 (v1.28.0)
+
+An app keeps a local copy of the BBS with a sync.  With `!x` (X1/X2) every
+DM part of the reply is sent only after the ACK of the previous one; over
+several hops a long reply rarely arrives in one go.  X3 is used for the
+bulk sync instead:
+
+- The app sends `!xs <since_id> <since_del> <upto>`.  The BBS answers
+  with one header DM (normal DM with ACK, region of the request), then
+  sends the data parts as DMs without ACK (`CLI_DATA`), one every
+  `SYNC_PART_INTERVAL` seconds (default 3.0), newest message first.
+- Every part holds whole lines of plain text and can be read on its own.
+  There is no compression: per part it saved only 2 of 27 parts.
+- The app asks for missing parts with `!xr <tag> <missing>`; only those
+  parts are sent again.
+- Data parts are sent only along a known direct path, never as flood.
+  Before each part the BBS reads the path of the app's node from its own
+  device; without a path the session stops and the app starts again.
+- Sync airtime is capped at `SYNC_AIRTIME_BUDGET_S` per hour (default
+  180 s, half of the 10 % duty cycle of 869.40–869.65 MHz).
+
+Settings in `config.py`: `SYNC_PART_INTERVAL`, `SYNC_SESSION_TTL`
+(default 600 s), `SYNC_AIRTIME_BUDGET_S`, `SYNC_X3_LIMIT` (messages per
+session, default 50).  The full protocol is in the module docstring of
+`services/bbs_service.py`.  `!x` is unchanged for older apps.
+
+On the full test board (51 messages) a complete sync takes 1 header DM
+and 27 data parts, about 14 s of airtime for the BBS node.
+
 #### Error handling
 
 | Situation | Reply |
@@ -1342,11 +1378,36 @@ each sent after the previous one is acknowledged (same as a long `!r` reply).
 
 Messages can only be deleted by the operator, from the BBS panel in MeshCore GUI (delete icon on each message, with confirmation). There is no mesh command for deleting messages. Expired messages (older than **Retain**) are removed automatically every `BBS_PURGE_INTERVAL` seconds (default 300) and directly after connect.
 
+#### Reset (emergency)
+
+Before an emergency the operator empties the BBS with **BBS Settings →
+Reset → Reset BBS**.  **Do not delete the messages one by one**: every
+delete is kept as a deletion record, and after a mass delete every app
+receives the complete list of deleted ids on its next sync — exactly when
+all apps start at once.
+
+The reset (v1.28.0):
+
+1. writes all messages and deletions to a JSON export in
+   `~/.meshcore-gui/bbs/reset/bbs_reset_<old epoch>_<UTC time>.json`
+   (never overwritten; when the export fails nothing is reset);
+2. removes all messages and deletions; numbering restarts, the next post
+   is confirmed as `Posted #1`;
+3. sets a new epoch.  Every app sees it on its next sync, discards its
+   copy and starts from the beginning: it gets only the header, no
+   deleted ids.
+
+`bbs_config.json` (channels, categories, retention, whitelist) is not
+changed.  Other running instances on the same host keep working and use
+the new epoch.  The dialog shows the number of messages before the
+reset and the path of the export afterwards.
+
 #### Storage
 
 ```
 ~/.meshcore-gui/bbs/bbs_messages.db    — SQLite message store (WAL mode)
 ~/.meshcore-gui/bbs/bbs_config.json    — Board configuration
+~/.meshcore-gui/bbs/reset/             — JSON exports of BBS resets (v1.28.0)
 ```
 
 ### 9.15. Channel Backup & Restore

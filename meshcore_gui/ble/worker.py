@@ -61,9 +61,11 @@ from meshcore_gui.core.protocols import SharedDataWriter
 from meshcore_gui.ble.commands import CommandHandler
 from meshcore_gui.ble.events import EventHandler
 from meshcore_gui.ble.packet_decoder import PacketDecoder
+from meshcore_gui.ble.sync_sender import SyncSender
 from meshcore_gui.services.bot import BotConfig, MeshBot
 from meshcore_gui.services.bbs_service import BbsCommandHandler, BbsService
 from meshcore_gui.services.bbs_config_store import BbsConfigStore
+from meshcore_gui.services.bbs_sync import X3SessionStore
 from meshcore_gui.services.bot_config_store import BotConfigStore
 from meshcore_gui.services.channel_region_store import ChannelRegionStore
 from meshcore_gui.services.cache import DeviceCache
@@ -189,11 +191,17 @@ class _BaseWorker(abc.ABC):
         # Independent of the bot; uses a shared config store and service.
         # The service and store are kept as attributes so the main loop
         # can run the BBS retention purge (see ``_purge_bbs``).
+        # The X3 session store (v1.28.0) is shared by the handler (which
+        # creates sessions on !xs) and the sync sender (which sends their
+        # data parts); it outlives a reconnect, the sender does not.
         self._bbs_config = BbsConfigStore()
         self._bbs_service = BbsService()
+        self._x3_sessions = X3SessionStore()
         self._bbs_handler = BbsCommandHandler(
             service=self._bbs_service, config_store=self._bbs_config,
+            sync_sessions=self._x3_sessions,
         )
+        self._sync_sender: Optional[SyncSender] = None
 
         # Repeater statistics poller — created only when both the
         # configuration store and the archive are supplied, so callers
@@ -316,6 +324,7 @@ class _BaseWorker(abc.ABC):
                 elif (
                     self.shared.has_pending_commands()
                     or self._cmd_handler.has_dm_deliveries()
+                    or self._sync_sender.is_active()
                 ):
                     await self._cancel_repeater_poll()
 
@@ -324,6 +333,9 @@ class _BaseWorker(abc.ABC):
                 # Sends the next DM part per recipient once the previous
                 # part is confirmed (ACK) or timed out; never waits itself.
                 await self._cmd_handler.process_dm_deliveries()
+                # Sends at most one BBS X3 data part (v1.28.0); never
+                # waits for more than the device's reply to that part.
+                await self._sync_sender.step()
             except Exception as e:
                 error_str = str(e).lower()
                 if any(kw in error_str for kw in self._disconnect_keywords):
@@ -371,6 +383,7 @@ class _BaseWorker(abc.ABC):
                 and self._repeater_task is None
                 and not self.shared.has_pending_commands()
                 and not self._cmd_handler.has_dm_deliveries()
+                and not self._sync_sender.is_active()
                 and now - last_repeater_poll > REPEATER_POLL_CHECK_INTERVAL
             ):
                 self._repeater_task = asyncio.create_task(self._poll_repeaters())
@@ -435,6 +448,11 @@ class _BaseWorker(abc.ABC):
         )
         self._cmd_handler.set_load_data_callback(self._load_data)
         self._cmd_handler.set_default_scope_reader(self._read_default_scope)
+        self._sync_sender = SyncSender(
+            mc=self.mc, shared=self.shared, sessions=self._x3_sessions,
+            epoch_reader=self._bbs_service.get_epoch,
+        )
+        self._cmd_handler.set_sync_sender(self._sync_sender)
 
         self.mc.subscribe(EventType.CHANNEL_MSG_RECV, self._evt_handler.on_channel_msg)
         self.mc.subscribe(EventType.CONTACT_MSG_RECV, self._evt_handler.on_contact_msg)

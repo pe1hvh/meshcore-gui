@@ -46,9 +46,9 @@ gives no ``"region"`` key, so the channel or device default applies
 
 Replaceable BBS sync replies (v1.26.4)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-The ``send_dm`` command of a reply to ``!x``, ``!h`` or ``!help`` carries
-``"replace": "bbs_sync"`` (:data:`BBS_SYNC_REPLACE_KEY`).  The DM sender
-then drops an older sync reply to the same node that is still queued or
+The ``send_dm`` command of a reply to ``!x``, ``!xs`` (v1.28.0), ``!h`` or
+``!help`` carries ``"replace": "bbs_sync"`` (:data:`BBS_SYNC_REPLACE_KEY`).
+The DM sender then drops an older sync reply to the same node that is still queued or
 being delivered: an app waits only for the reply to its latest request.
 """
 
@@ -60,6 +60,7 @@ from meshcore_gui.core.protocols import SharedDataWriter
 from meshcore_gui.ble.packet_decoder import PacketDecoder, PayloadType
 from meshcore_gui.services.bot import MeshBot
 from meshcore_gui.services.dedup import DualDeduplicator
+from meshcore_gui.services.bbs_sync import header_tag
 from meshcore_gui.services.region_service import UNKNOWN_REGION_PREFIX
 
 BBS_SYNC_REPLACE_KEY: str = "bbs_sync"
@@ -67,9 +68,11 @@ BBS_SYNC_REPLACE_KEY: str = "bbs_sync"
 (v1.26.4): a newer such reply to the same node drops the older one from
 the DM queue (see ``CommandHandler._cmd_send_dm``)."""
 
-BBS_SYNC_COMMANDS: tuple = ("!x", "!h", "!help")
+BBS_SYNC_COMMANDS: tuple = ("!x", "!xs", "!h", "!help")
 """First words of BBS DM commands whose reply is replaceable: the sync
-and help commands an app sends while it waits for one answer only."""
+and help commands an app sends while it waits for one answer only.
+``!xs`` (X3 header, v1.28.0) is replaceable too; ``!xr`` is not: its
+``gone`` reply must not drop the header of a newer session."""
 
 if TYPE_CHECKING:
     from meshcore_gui.services.bbs_service import BbsCommandHandler
@@ -843,12 +846,17 @@ class EventHandler:
         Returns:
             ``send_dm`` command dict; with ``"replace":``
             :data:`BBS_SYNC_REPLACE_KEY` when *request* is a sync or help
-            command (v1.26.4).
+            command (v1.26.4), and with ``"sync_tag"`` when *reply* is an
+            X3 header (v1.28.0): the sync sender starts that session
+            once the header is acknowledged.
         """
         command = {"action": "send_dm", "pubkey": pubkey, "text": reply}
         command.update(settings or {})
         if cls._is_bbs_sync_request(request):
             command["replace"] = BBS_SYNC_REPLACE_KEY
+        tag = header_tag(reply)
+        if tag:
+            command["sync_tag"] = tag
         return command
 
     @staticmethod

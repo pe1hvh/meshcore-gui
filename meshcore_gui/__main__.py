@@ -307,7 +307,8 @@ def main():
     _route_page = RoutePage(_shared)
     _archive_page = ArchivePage(_shared)
     from meshcore_gui.services.bbs_config_store import BbsConfigStore as _BCS
-    _bbs_settings_page = BbsSettingsPage(_shared, _BCS())
+    from meshcore_gui.services.bbs_service import BbsService as _BS
+    _bbs_settings_page = BbsSettingsPage(_shared, _BCS(), _BS())
 
     # ── Register public REST API routes (optional) ──
     if config.API_ENABLED:

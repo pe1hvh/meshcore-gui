@@ -33,6 +33,33 @@ Tables in ``bbs_messages.db``:
    Rows are never purged.  Messages removed by the retention purge are
    not recorded: a client applies the same retention itself.
 
+Epoch and reset (v1.28.0)
+~~~~~~~~~~~~~~~~~~~~~~~~~
+The ``epoch`` in ``bbs_meta`` tells a syncing client that message ids it
+holds still belong to this database; a client that sees another epoch
+discards its copy and syncs from ``0``.  ``_init_db`` sets it once (Unix
+seconds); only :meth:`BbsService.reset` changes it.
+
+``reset()`` is the emergency action of the operator (BBS Settings page,
+GUI only; no mesh command reaches it).  In one SQLite transaction
+(``BEGIN IMMEDIATE``, so other instances on the same file wait via their
+busy timeout) it:
+
+1. reads every row of ``bbs_messages`` and ``bbs_deleted`` and writes them
+   to a JSON export (``~/.meshcore-gui/bbs/reset/bbs_reset_<old_epoch>_
+   <UTC yyyymmdd-HHMMSS>.json``, written atomically, never overwritten);
+   when that fails the transaction is rolled back: no reset without an
+   export;
+2. empties both tables and removes their ``sqlite_sequence`` rows, so the
+   next message is ``#1`` and the next deletion seq ``1``;
+3. sets the epoch to ``max(now, old_epoch + 1)``, so it always differs.
+
+The database file stays in place: other running instances keep their
+connection and see the new epoch on their next ``get_epoch``.  After a
+reset the next sync of a client gets the new epoch, no records and no
+``-`` lines, instead of the full list of deleted ids that deleting every
+message one by one would send to every client.
+
 Sync protocol ``!x`` (v1.26.0)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Request (DM; same whitelist check as the other DM commands, so any
@@ -112,6 +139,86 @@ k=<wait factor>``: the board's DM delivery settings for BBS replies (see
 one reply part.  A server before v1.27.0 ignores the ``x`` and answers
 with the plain help text; an app then uses its own defaults.  Plain
 ``!h`` is unchanged; the ``x`` is matched case-insensitively.
+
+Sync protocol X3 (v1.28.0)
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+Bulk sync over several hops with selective repeat, newest first.  ``!x``
+(X1/X2) is unchanged for older clients.  Part building and the session
+store are in :mod:`meshcore_gui.services.bbs_sync`, sending the data
+parts in :mod:`meshcore_gui.ble.sync_sender`.  The protocol section below
+is the same in meshcore-open.
+
+Commands (client to BBS, ``TXT_TYPE_PLAIN`` DM, normal ACK; same
+whitelist check as the other DM commands)::
+
+    !xs <since_id> <since_del> <upto> [z]
+    !xr <tag> <missing>
+
+- ``since_id``: every record with ``id <= since_id`` is complete in the
+  client copy.  ``since_del``: highest deletion sequence number processed
+  (as in X1).  ``upto``: ``0`` = no upper bound; otherwise only records
+  with ``since_id < id < upto``.  ``z``: reserved for compressed parts;
+  this version accepts it and still sends plain parts only.
+- ``missing``: comma-separated part indexes and ranges, e.g.
+  ``3,7,12-14``.
+- An invalid ``!xs`` gets ``Usage: !xs <since_id> <since_del> <upto> [z]``,
+  an invalid ``!xr`` ``Usage: !xr <tag> <missing>``.  A server before
+  v1.28.0 does not answer ``!xs`` at all.
+
+Header (part 0, ``TXT_TYPE_PLAIN`` DM via the ACK'd DM queue, region of
+the request)::
+
+    X3|<tag>|<epoch>|<parts>|<n>|<more>|<del_seq>|<top_id>|<since_id>|<since_del>|<upto>|<dict>
+
+- ``tag``: 2 base64 characters, new for every ``!xs``.  ``parts``: data
+  parts, indexes ``1..parts``.  ``n``: records in this session, at most
+  ``SYNC_X3_LIMIT`` (``config.py``).  ``more = 1``: older records below
+  the lowest id of this session remain.  ``top_id``: highest record id in
+  this session (``0`` when ``n = 0``).  ``dict``: always ``0`` (no
+  compression; reserved).  The cursors of the request are echoed.
+
+Data parts (indexes ``1..parts``, ``TXT_TYPE_CLI_DATA`` DMs, no ACK)::
+
+    <tag>|<index>|<f><payload>
+
+- ``f = P``: plain text lines; the only flag this version sends (``Z``
+  is reserved for compressed parts; a client ignores a part with another
+  flag).  Per-part deflate without a preset dictionary saved 2 of 27
+  parts on the test board, so no compression is used.  A whole part is
+  at most 160 UTF-8 bytes.
+- The lines use the X1 formats (``R|``, ``-``, records, ``+``) and every
+  line ends with a line feed.  Order: ``R|`` lines, ``-`` lines, then
+  records in **descending** id.  A part holds whole lines only; only a
+  record longer than one part is split, its ``+`` lines follow in the
+  next part(s).  In X3 a line is at most 150 bytes, so it fits a part
+  with its prefix.
+
+Session gone: ``X3|<tag>|gone`` (PLAIN, region of the request) when an
+``!xr`` refers to an unknown or expired session, or to a session of
+another epoch.
+
+Sending rules (BBS):
+
+- The header goes first, via the DM queue (ACK, retries, region).  Data
+  parts start only after the header is acknowledged.  No header ACK
+  after the board's ``dm_max_attempts``: the session is dropped.
+- Before each data part the contact is read from the device
+  (``CMD_GET_CONTACT_BY_KEY``): without a known direct ``out_path`` the
+  session stops.  Data parts are never flooded; when the device still
+  reports a flood send, the session stops.
+- One data part per ``SYNC_PART_INTERVAL`` seconds for the whole node,
+  also with several sessions; the sender waits while other commands are
+  queued.  meshcore-open assumes 3.0 s.
+- ``!xr`` queues only the listed parts again (unknown indexes are
+  ignored), same interval, same rules; it gets no PLAIN reply.
+- A new ``!xs`` from the same client replaces its running session; its
+  header replaces a queued older sync reply (``replace`` key).
+- A session expires ``SYNC_SESSION_TTL`` seconds after its last part (or
+  its creation, or its last ``!xr``).
+- Airtime: the estimated airtime of the data parts sent in the last hour
+  is capped by ``SYNC_AIRTIME_BUDGET_S``; above it the parts wait.
+- A session stops when the database epoch is no longer the epoch it was
+  built for (reset, also by another instance).
 """
 
 # The service and its command handler share this module since v1.14.0;
@@ -120,7 +227,10 @@ with the plain help text; an app then uses its own defaults.  Plain
 # pylint: disable=too-many-lines
 
 import base64
+import json
+import os
 import sqlite3
+import tempfile
 import threading
 import time
 import zlib
@@ -129,11 +239,28 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from meshcore_gui.config import debug_print
+from meshcore_gui.config import SYNC_X3_LIMIT, VERSION, debug_print
 from meshcore_gui.services.bbs_config_store import DEFAULT_SYNC_LIMIT, BbsBoard
+from meshcore_gui.services.bbs_sync import (
+    X3_GONE,
+    X3_HEADER_TAG,
+    X3_LINE_MAX_BYTES,
+    X3SessionStore,
+    build_parts,
+    parse_missing,
+)
 
 BBS_DIR = Path.home() / ".meshcore-gui" / "bbs"
 BBS_DB_PATH = BBS_DIR / "bbs_messages.db"
+BBS_RESET_DIR = BBS_DIR / "reset"
+"""Directory of the JSON exports written by :meth:`BbsService.reset`
+(v1.28.0)."""
+
+RESET_EXPORT_FORMAT: str = "meshcore-gui-bbs-reset"
+"""``format`` field of a reset export."""
+
+RESET_EXPORT_FORMAT_VERSION: int = 1
+"""``format_version`` field of a reset export."""
 
 SYNC_LINE_MAX_BYTES: int = 160
 """Maximum UTF-8 bytes of one ``!x`` reply line: the firmware DM text
@@ -503,6 +630,197 @@ class BbsService:
                 ).fetchall()
         return [self._row_to_msg(r) for r in rows]
 
+    def get_messages_window(
+        self, channels: List[int], since_id: int, upto: int, limit: int,
+    ) -> List[BbsMessage]:
+        """Return messages with ``since_id < id < upto``, highest id first (v1.28.0).
+
+        Args:
+            channels: MeshCore channel indices of the board.
+            since_id: Highest id the client has complete; ``0`` = all.
+            upto:     Upper bound (exclusive); ``0`` = no upper bound.
+            limit:    Maximum number of messages returned.
+
+        Returns:
+            Up to *limit* ``BbsMessage`` objects ordered by id descending;
+            empty when *channels* is empty.
+        """
+        if not channels:
+            return []
+        placeholders = ",".join("?" * len(channels))
+        query = (
+            f"SELECT id, channel, region, category, sender, sender_key, text, timestamp "
+            f"FROM bbs_messages WHERE channel IN ({placeholders}) AND id > ? "
+            f"AND (? = 0 OR id < ?) ORDER BY id DESC LIMIT ?"
+        )
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    query, list(channels) + [since_id, upto, upto, limit]
+                ).fetchall()
+        return [self._row_to_msg(r) for r in rows]
+
+    def count_messages(self) -> int:
+        """Return the number of messages in the database, all channels (v1.28.0).
+
+        Returns:
+            Row count of ``bbs_messages``: what :meth:`reset` removes.
+        """
+        with self._lock:
+            with self._connect() as conn:
+                return int(conn.execute("SELECT COUNT(*) FROM bbs_messages").fetchone()[0])
+
+    def reset(self, export_dir: Optional[Path] = None) -> Tuple[int, Path]:
+        """Export and remove every message, restart numbering, set a new epoch (v1.28.0).
+
+        Runs in one SQLite transaction started with ``BEGIN IMMEDIATE``:
+        other instances on the same file wait via their busy timeout.  The
+        JSON export (:meth:`_write_export`) is written inside the
+        transaction, before the deletes; when it fails the transaction is
+        rolled back and the database is unchanged.  The database file is
+        not replaced, so other running instances keep a valid connection.
+
+        Args:
+            export_dir: Directory of the export; default
+                :data:`BBS_RESET_DIR`.  Created when missing.
+
+        Returns:
+            Tuple of (number of messages removed, path of the export).
+
+        Raises:
+            OSError: When the export cannot be written (nothing changed).
+            sqlite3.Error: When the database cannot be changed.  When the
+                commit fails after the export was written, the export file
+                is kept.
+        """
+        export_dir = BBS_RESET_DIR if export_dir is None else export_dir
+        with self._lock:
+            conn = sqlite3.connect(
+                str(self._db_path), isolation_level=None, check_same_thread=False,
+            )
+            try:
+                conn.execute("PRAGMA busy_timeout=3000")
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    messages = self._all_rows(conn, "SELECT * FROM bbs_messages ORDER BY id")
+                    deleted = self._all_rows(conn, "SELECT * FROM bbs_deleted ORDER BY seq")
+                    row = conn.execute(
+                        "SELECT value FROM bbs_meta WHERE key = 'epoch'"
+                    ).fetchone()
+                    old_epoch = row[0] if row else "0"
+                    try:
+                        old_number = int(old_epoch)
+                    except ValueError:
+                        old_number = 0
+                    new_epoch = str(max(int(time.time()), old_number + 1))
+                    path = self._write_export(
+                        export_dir, old_epoch, new_epoch, messages, deleted,
+                    )
+                    conn.execute("DELETE FROM bbs_messages")
+                    conn.execute("DELETE FROM bbs_deleted")
+                    conn.execute(
+                        "DELETE FROM sqlite_sequence "
+                        "WHERE name IN ('bbs_messages', 'bbs_deleted')"
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO bbs_meta (key, value) VALUES ('epoch', ?)",
+                        (new_epoch,),
+                    )
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+                try:
+                    conn.execute("COMMIT")
+                except sqlite3.Error:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    debug_print(f"BBS: reset failed at commit; export kept at {path}")
+                    raise
+            finally:
+                conn.close()
+        debug_print(
+            f"BBS: reset — {len(messages)} message(s) and {len(deleted)} "
+            f"deletion(s) removed, epoch {old_epoch} -> {new_epoch}, export {path}"
+        )
+        return len(messages), path
+
+    @staticmethod
+    def _all_rows(conn: sqlite3.Connection, query: str) -> List[Dict[str, object]]:
+        """Return every row of *query* as a dict with all columns as stored.
+
+        Args:
+            conn:  Open connection.
+            query: ``SELECT *`` query.
+
+        Returns:
+            One dict per row, keys = column names, values unconverted.
+        """
+        cursor = conn.execute(query)
+        names = [col[0] for col in cursor.description]
+        return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+    @staticmethod
+    def _write_export(
+        export_dir: Path,
+        old_epoch: str,
+        new_epoch: str,
+        messages: List[Dict[str, object]],
+        deleted: List[Dict[str, object]],
+    ) -> Path:
+        """Write the reset export atomically and return its path (v1.28.0).
+
+        The file is written to a temporary file in *export_dir*, flushed
+        with ``fsync`` and then renamed.  An existing file is never
+        overwritten.
+
+        Args:
+            export_dir: Target directory, created when missing.
+            old_epoch:  Epoch before the reset.
+            new_epoch:  Epoch after the reset.
+            messages:   All rows of ``bbs_messages``, ascending id.
+            deleted:    All rows of ``bbs_deleted``, ascending seq.
+
+        Returns:
+            Path of ``bbs_reset_<old_epoch>_<UTC yyyymmdd-HHMMSS>.json``.
+
+        Raises:
+            OSError: When the directory or file cannot be written, or the
+                file already exists.
+        """
+        now = datetime.now(timezone.utc)
+        export_dir.mkdir(parents=True, exist_ok=True)
+        path = export_dir / f"bbs_reset_{old_epoch}_{now.strftime('%Y%m%d-%H%M%S')}.json"
+        if path.exists():
+            raise FileExistsError(f"reset export already exists: {path}")
+        content = {
+            "format": RESET_EXPORT_FORMAT,
+            "format_version": RESET_EXPORT_FORMAT_VERSION,
+            "meshcore_gui_version": VERSION,
+            "reset_at": now.isoformat(),
+            "old_epoch": old_epoch,
+            "new_epoch": new_epoch,
+            "message_count": len(messages),
+            "deleted_count": len(deleted),
+            "messages": messages,
+            "deleted": deleted,
+        }
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".bbs_reset_", suffix=".tmp", dir=str(export_dir),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(content, handle, ensure_ascii=False, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.rename(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return path
+
     def get_deletions_since(self, since_seq: int) -> Tuple[List[int], int]:
         """Return operator deletions after *since_seq*.
 
@@ -669,6 +987,8 @@ class BbsCommandHandler:
 
         !x [since_id] [since_del]     — sync: messages, retention, deletions
         !x <since_id> <since_del> z   — same, compressed (v1.26.4)
+        !xs <since_id> <since_del> <upto> [z] — sync X3 (v1.28.0)
+        !xr <tag> <missing>           — resend X3 data parts (v1.28.0)
 
     Category abbreviations are computed automatically as the shortest unique
     prefix per category within the configured list.  ``!r`` and ``!bbs help``
@@ -677,6 +997,9 @@ class BbsCommandHandler:
     Args:
         service:      Shared ``BbsService`` instance.
         config_store: ``BbsConfigStore`` instance for live board config.
+        sync_sessions: X3 session store shared with the sync sender
+                      (v1.28.0).  ``None``: ``!xs`` and ``!xr`` are not
+                      handled (no reply), as on a server before v1.28.0.
     """
 
     READ_LIMIT: int = 5
@@ -703,9 +1026,15 @@ class BbsCommandHandler:
     end are not skipped.
     """
 
-    def __init__(self, service: BbsService, config_store) -> None:
+    def __init__(
+        self,
+        service: BbsService,
+        config_store,
+        sync_sessions: Optional[X3SessionStore] = None,
+    ) -> None:
         self._service = service
         self._config_store = config_store
+        self._sync_sessions = sync_sessions
 
     # ------------------------------------------------------------------
     # Public entry points
@@ -836,6 +1165,14 @@ class BbsCommandHandler:
         if first == "!x":
             rest = text[len(first):].strip()
             return self._handle_sync(board, rest)
+
+        if first == "!xs" and self._sync_sessions is not None:
+            rest = text[len(first):].strip()
+            return self._handle_sync_x3(board, sender_key, rest)
+
+        if first == "!xr" and self._sync_sessions is not None:
+            rest = text[len(first):].strip()
+            return self._handle_resend_x3(sender_key, rest)
 
         if first == "!bbs":
             parts = text.split(None, 2)
@@ -1235,15 +1572,8 @@ class BbsCommandHandler:
         records = batch[:board.sync_limit]
         deleted_ids, del_seq = self._service.get_deletions_since(since_del)
 
-        abbrev_of = {
-            cat: abbr
-            for abbr, cat in self.compute_abbreviations(board.categories).items()
-        }
-        retention = [f"*:{board.default_retention_days}"] + [
-            f"{abbrev_of.get(cat.upper(), cat.upper())}:{board.retention_days_for(cat)}"
-            for cat in board.categories
-        ]
-        lines = self._pack_items("R|", retention)
+        abbrev_of = self._abbrev_of(board)
+        lines = self._pack_items("R|", self._retention_items(board, abbrev_of))
         for msg in records:
             lines += self._record_lines(msg, abbrev_of)
         lines += self._pack_items("-", [str(i) for i in deleted_ids])
@@ -1252,6 +1582,130 @@ class BbsCommandHandler:
             f"{int(more)}|{del_seq}|{len(deleted_ids)}|{len(lines)}"
         )
         return header, lines
+
+    def _abbrev_of(self, board: BbsBoard) -> Dict[str, str]:
+        """Return the mapping upper-case category name → abbreviation.
+
+        Args:
+            board: Active ``BbsBoard``.
+
+        Returns:
+            Abbreviation per configured category.
+        """
+        return {
+            cat: abbr
+            for abbr, cat in self.compute_abbreviations(board.categories).items()
+        }
+
+    @staticmethod
+    def _retention_items(board: BbsBoard, abbrev_of: Dict[str, str]) -> List[str]:
+        """Return the items of the ``R`` lines: ``*:<days>`` and ``<abbr>:<days>``.
+
+        Args:
+            board:     Active ``BbsBoard``.
+            abbrev_of: Result of :meth:`_abbrev_of`.
+
+        Returns:
+            Retention items in board category order, ``*`` first.
+        """
+        return [f"*:{board.default_retention_days}"] + [
+            f"{abbrev_of.get(cat.upper(), cat.upper())}:{board.retention_days_for(cat)}"
+            for cat in board.categories
+        ]
+
+    # ------------------------------------------------------------------
+    # Sync X3 — !xs / !xr (v1.28.0)
+    # ------------------------------------------------------------------
+
+    def _handle_sync_x3(self, board: BbsBoard, sender_key: str, args: str) -> str:
+        """Handle ``!xs <since_id> <since_del> <upto> [z]``: start an X3 session.
+
+        Builds the plain data parts, stores the session (replacing a
+        running session of the same client) and returns the header.  The
+        flag ``z`` is accepted and ignored: this version sends no
+        compressed parts (header ``dict = 0``).  The session
+        starts sending once the header is acknowledged (see
+        ``CommandHandler`` and ``SyncSender``).
+
+        Args:
+            board:      Active ``BbsBoard``.
+            sender_key: Public key (prefix) of the client.
+            args:       Text after ``!xs``.
+
+        Returns:
+            The X3 header, or the usage line when *args* is not valid.
+        """
+        usage = "Usage: !xs <since_id> <since_del> <upto> [z]"
+        tokens = args.split() if args else []
+        compressed = len(tokens) == 4 and tokens[3] == SYNC_COMPRESS_FLAG
+        numbers = tokens[:3] if compressed else tokens
+        if len(numbers) != 3 or not all(
+            t.isascii() and t.isdigit() and int(t) <= SYNC_MAX_ID for t in numbers
+        ):
+            return usage
+        since_id, since_del, upto = (int(t) for t in numbers)
+
+        batch = self._service.get_messages_window(
+            board.channels, since_id, upto, SYNC_X3_LIMIT + 1,
+        )
+        more = len(batch) > SYNC_X3_LIMIT
+        records = batch[:SYNC_X3_LIMIT]
+        deleted_ids, del_seq = self._service.get_deletions_since(since_del)
+        abbrev_of = self._abbrev_of(board)
+        lines = self._pack_items(
+            "R|", self._retention_items(board, abbrev_of), X3_LINE_MAX_BYTES,
+        )
+        lines += self._pack_items("-", [str(i) for i in deleted_ids], X3_LINE_MAX_BYTES)
+        for msg in records:
+            lines += self._record_lines(msg, abbrev_of, X3_LINE_MAX_BYTES)
+
+        epoch = self._service.get_epoch()
+        session = self._sync_sessions.create(
+            sender_key, epoch, lambda tag: build_parts(tag, lines),
+        )
+        top_id = records[0].id if records else 0
+        debug_print(
+            f"BBS X3 {session.tag} for {sender_key[:8]}: {len(session.parts)} part(s), "
+            f"{len(records)} record(s), more={int(more)}"
+        )
+        # dict = 0: this version sends plain parts only, also when the
+        # client offers ``z`` (accepted and ignored).
+        return (
+            f"{X3_HEADER_TAG}|{session.tag}|{epoch}|{len(session.parts)}|"
+            f"{len(records)}|{int(more)}|{del_seq}|{top_id}|{since_id}|"
+            f"{since_del}|{upto}|0"
+        )
+
+    def _handle_resend_x3(self, sender_key: str, args: str) -> Optional[str]:
+        """Handle ``!xr <tag> <missing>``: queue the listed parts again.
+
+        Args:
+            sender_key: Public key (prefix) of the client.
+            args:       Text after ``!xr``.
+
+        Returns:
+            ``None`` when the parts are queued (no PLAIN reply),
+            ``X3|<tag>|gone`` when the session is unknown, expired or of
+            another epoch, or the usage line when *args* is not valid.
+        """
+        tokens = args.split() if args else []
+        missing = parse_missing(tokens[1]) if len(tokens) == 2 else None
+        if missing is None:
+            return "Usage: !xr <tag> <missing>"
+        tag = tokens[0]
+        session = self._sync_sessions.get(sender_key, tag)
+        if session is None or session.epoch != self._service.get_epoch():
+            if session is not None:
+                self._sync_sessions.remove(sender_key, tag)
+            debug_print(f"BBS X3 {tag} for {sender_key[:8]}: !xr for unknown session")
+            return f"{X3_HEADER_TAG}|{tag}|{X3_GONE}"
+        queued = [i for i in missing if i <= len(session.parts) and i not in session.pending]
+        session.pending.extend(queued)
+        session.last_activity = time.monotonic()
+        debug_print(
+            f"BBS X3 {tag} for {sender_key[:8]}: !xr queued {len(queued)} part(s)"
+        )
+        return None
 
     @staticmethod
     def _compress_reply(text: str) -> str:
@@ -1316,17 +1770,25 @@ class BbsCommandHandler:
             head = text[:1]
         return head, text[len(head):]
 
-    def _record_lines(self, msg: BbsMessage, abbrev_of: Dict[str, str]) -> List[str]:
+    def _record_lines(
+        self,
+        msg: BbsMessage,
+        abbrev_of: Dict[str, str],
+        max_bytes: int = SYNC_LINE_MAX_BYTES,
+    ) -> List[str]:
         """Return the sync lines for one message record.
 
         Args:
             msg:       Message to encode.
             abbrev_of: Mapping upper-case category name → abbreviation,
                        for the configured categories.
+            max_bytes: Maximum UTF-8 bytes per line; default
+                       :data:`SYNC_LINE_MAX_BYTES` (``!x``), X3 passes
+                       ``X3_LINE_MAX_BYTES`` (v1.28.0).
 
         Returns:
             One record line, followed by ``+<id>|`` continuation lines
-            when the record exceeds :data:`SYNC_LINE_MAX_BYTES`.
+            when the record exceeds *max_bytes*.
             ``CommandHandler._split_reply`` strips trailing whitespace per
             line, so whitespace at a cut is moved to the start of the next
             line, unless that part would then be only whitespace.
@@ -1343,10 +1805,10 @@ class BbsCommandHandler:
             f"{msg.id}|{self._to_unix(msg.timestamp)}|{cat}|"
             f"{self._sync_field(msg.region)}|{self._sync_field(msg.sender)}|{text}"
         )
-        first, rest = self._keep_whitespace(*self._cut_utf8(line, SYNC_LINE_MAX_BYTES))
+        first, rest = self._keep_whitespace(*self._cut_utf8(line, max_bytes))
         lines = [first]
         prefix = f"+{msg.id}|"
-        budget = SYNC_LINE_MAX_BYTES - len(prefix.encode("utf-8"))
+        budget = max_bytes - len(prefix.encode("utf-8"))
         while rest:
             part, rest = self._keep_whitespace(*self._cut_utf8(rest, budget))
             lines.append(prefix + part)
@@ -1372,22 +1834,27 @@ class BbsCommandHandler:
         return kept, head[len(kept):] + rest
 
     @staticmethod
-    def _pack_items(prefix: str, items: List[str]) -> List[str]:
+    def _pack_items(
+        prefix: str, items: List[str], max_bytes: int = SYNC_LINE_MAX_BYTES,
+    ) -> List[str]:
         """Pack comma-separated *items* into lines of at most the byte limit.
 
         Args:
-            prefix: Line prefix, e.g. ``"R|"`` or ``"-"``.
-            items:  Short ASCII items (each far below the limit).
+            prefix:    Line prefix, e.g. ``"R|"`` or ``"-"``.
+            items:     Short ASCII items (each far below the limit).
+            max_bytes: Maximum UTF-8 bytes per line; default
+                       :data:`SYNC_LINE_MAX_BYTES` (``!x``), X3 passes
+                       ``X3_LINE_MAX_BYTES`` (v1.28.0).
 
         Returns:
-            Lines ``<prefix><item>,<item>,...``, each at most
-            :data:`SYNC_LINE_MAX_BYTES` bytes; empty when *items* is empty.
+            Lines ``<prefix><item>,<item>,...``, each at most *max_bytes*
+            bytes; empty when *items* is empty.
         """
         lines: List[str] = []
         current = ""
         for item in items:
             candidate = f"{current},{item}" if current else item
-            if current and len((prefix + candidate).encode("utf-8")) > SYNC_LINE_MAX_BYTES:
+            if current and len((prefix + candidate).encode("utf-8")) > max_bytes:
                 lines.append(prefix + current)
                 candidate = item
             current = candidate

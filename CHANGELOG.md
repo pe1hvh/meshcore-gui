@@ -11,6 +11,101 @@ Format follows [Keep a Changelog](https://keepachangelog.com/) and [Semantic Ver
 ---
 
 
+## [1.28.0] - 2026-12-02 — BBS sync protocol X3, BBS reset with new epoch and JSON export
+
+### Added
+- 🆕 **Sync protocol X3** (`services/bbs_service.py`, `!xs` / `!xr`):
+  bulk sync with selective repeat, newest record first.  `!xs <since_id>
+  <since_del> <upto> [z]` gets one header DM (`X3|<tag>|<epoch>|<parts>|
+  <n>|<more>|<del_seq>|<top_id>|<since_id>|<since_del>|<upto>|<dict>`)
+  via the ACK'd DM queue; after its ACK the data parts
+  (`<tag>|<index>|<P|Z><payload>`, at most 160 bytes, whole lines,
+  `R|` lines, `-` lines, then records by descending id; plain text,
+  `P`) go out as DMs with `txt_type` `CLI_DATA` (no ACK).  The flag `z`
+  is accepted and ignored: no compression, header `dict = 0`.  `!xr <tag> <missing>` queues only
+  the listed parts again; an unknown or expired session gets
+  `X3|<tag>|gone`.  New `BbsService.get_messages_window` (descending,
+  `since_id < id < upto`).  Protocol in the module docstring.
+- 🆕 **`services/bbs_sync.py`** (new): part building (whole lines, plain),
+  `!xr` list parsing, header tag detection, `X3Session` / `X3SessionStore`
+  (one session per client, replaced by a new `!xs`, expiry).
+- 🆕 **`ble/sync_sender.py`** (new): `SyncSender` sends at most one data part
+  per main-loop iteration and one per `SYNC_PART_INTERVAL` for the whole
+  node; waits while commands are queued; reads the client contact from the
+  device before each part (`CMD_GET_CONTACT_BY_KEY`) and stops the session
+  without a known direct path or when the device reports a flood send;
+  stops a session whose epoch is no longer the database epoch; caps the
+  estimated airtime per hour at `SYNC_AIRTIME_BUDGET_S`; logs per session
+  tag parts sent, resent and the reason of an abort.  The
+  `CMD_SEND_TXT_MSG` frame is built with `txt_type = 1` (the lib's
+  `send_cmd()` sends `CLI_COMMAND` to a chat contact).
+- 🆕 **BBS reset** (`BbsService.reset`, `BbsService.count_messages`): in one
+  `BEGIN IMMEDIATE` transaction all rows of `bbs_messages` and
+  `bbs_deleted` are written to a JSON export
+  (`~/.meshcore-gui/bbs/reset/bbs_reset_<old_epoch>_<UTC yyyymmdd-HHMMSS>.json`,
+  atomic, never overwritten), both tables are emptied, their
+  `sqlite_sequence` rows removed (next post `#1`) and the epoch set to
+  `max(now, old + 1)`.  No export, no reset.
+- 🆕 **Reset section in BBS Settings** (`gui/panels/bbs_panel.py`): collapsed
+  section with **Reset BBS**; confirmation dialog with the number of
+  messages, result dialog with the export path.  GUI only.
+- `config.py`: `SYNC_PART_INTERVAL` (3.0 s), `SYNC_SESSION_TTL` (600 s),
+  `SYNC_AIRTIME_BUDGET_S` (180 s), `SYNC_X3_LIMIT` (50).
+- `tests/test_bbs_sync_x3.py` (new, 38 tests) and `tests/test_bbs_reset.py`
+  (new, 9 tests).
+
+### Changed
+- ⚙️ `ble/commands.py`: a `send_dm` command may carry `sync_tag`; when that
+  DM (an X3 header) is confirmed the sync sender starts the session, when
+  it fails or is replaced by a newer sync reply the session is dropped
+  (`CommandHandler.set_sync_sender`).
+- `ble/events.py`: `!xs` joins `BBS_SYNC_COMMANDS` (replaceable reply); the
+  `send_dm` command of an X3 header carries its tag.
+- `ble/worker.py`: creates the X3 session store and the sync sender, runs
+  `SyncSender.step()` after the DM deliveries; a running sync counts as
+  traffic for the repeater poll (not started, or cancelled).
+- `BbsCommandHandler(…, sync_sessions=None)`: without a store `!xs` / `!xr`
+  are not answered, as before.  `_record_lines` and `_pack_items` take an
+  optional line limit (default unchanged); `_abbrev_of` and
+  `_retention_items` are shared by `!x` and `!xs` (same output).
+- `BbsSettingsPage(…, service=None)`; `__main__.py` passes a `BbsService`.
+- Module docstring of `bbs_service.py`: X3 section, epoch and reset.
+- README §9.14: X3, Reset (emergency procedure), storage.
+
+### Impact
+- `!x` (X1/X2) and all other BBS commands are unchanged; an app without X3
+  works as before.  A server before 1.28.0 does not answer `!xs`.
+- meshcore-open assumes `SYNC_PART_INTERVAL` = 3.0 s for its repair rounds;
+  a higher value makes the app ask for parts too early (extra airtime only).
+- Measured on the test board (51 messages, limit 50): X2 13 parts in 2
+  rounds with an ACK per part; X3 1 header + 27 plain parts, one ACK,
+  about 14 s airtime.  Independent plain parts cost bytes compared with
+  one compressed stream; they buy resend of only the lost parts.
+- Reset: every app discards its copy on its next sync (new epoch) and gets
+  only a header; old ids stay apart in the export by the old epoch.
+  `bbs_config.json` is untouched.  A second instance on the same database
+  keeps working; its X3 sessions stop at the next part (epoch check).
+- The Reset dialog uses `nicegui.run.io_bound` so the GUI does not block
+  while another instance holds the database.
+
+### Rationale
+- Over several hops stop-and-wait needs every part and its ACK to survive a
+  full round trip; a ~25-part reply almost never arrived.  Without ACKs the
+  parts pipeline along the path and only lost parts are resent.  Newest
+  first makes the current messages usable first.
+- No compression in X3: deflate per part without a preset dictionary
+  saved 2 of 27 parts; a preset dictionary saved 7 but would have to be
+  kept byte-identical in both repositories, which is not wanted.
+- The device decides direct or flood from its own contact table; the GUI
+  contact list can be 5 minutes old and does not follow path updates, so
+  the path is read from the device before each part.
+- Deleting all messages one by one before an emergency would send every
+  app the full list of deleted ids at the moment all apps sync at once; a
+  new epoch makes the next sync empty.  Numbering restarts at #1 because a
+  high first number in an emergency confuses operators and participants.
+
+---
+
 ## [1.27.0] - 2026-11-19 — BBS sync settings per board, announced to apps
 
 ### Added

@@ -76,6 +76,10 @@ class _DmDelivery:
                       its ACK (default ``DM_FLOOD_MIN_WAIT``).
         wait_factor:  Factor on the firmware's suggested timeout
                       (default ``DM_WAIT_FACTOR``).
+        sync_tag:     Tag of the BBS X3 session whose header this DM is
+                      (v1.28.0).  When all parts are confirmed the sync
+                      sender starts the session; when the DM fails or is
+                      replaced, the session is dropped.  Empty: no session.
     """
 
     pubkey: str
@@ -93,6 +97,7 @@ class _DmDelivery:
     flood_after: int = DM_FLOOD_AFTER
     flood_min_wait: float = DM_FLOOD_MIN_WAIT
     wait_factor: float = DM_WAIT_FACTOR
+    sync_tag: str = ""
 
 
 class CommandHandler:
@@ -143,6 +148,10 @@ class CommandHandler:
         # lower case).  Only the head of each queue is active; see
         # ``process_dm_deliveries``.
         self._dm_queues: Dict[str, Deque[_DmDelivery]] = {}
+
+        # BBS X3 sync sender (v1.28.0): told when an X3 header DM is
+        # confirmed or fails.  None: no X3 sessions (set_sync_sender).
+        self._sync_sender = None
 
         # Handler registry — add new commands here (OCP)
         self._handlers: Dict[str, object] = {
@@ -419,7 +428,8 @@ class CommandHandler:
                  ``flood_min_wait`` and ``wait_factor`` (delivery
                  settings of this DM; absent: the ``DM_*`` defaults
                  from ``config.py``).  The BBS passes the sync
-                 settings of its board, already validated.
+                 settings of its board, already validated.  Since v1.28.0
+                 also ``sync_tag`` (see ``_DmDelivery``).
         """
         pubkey = cmd.get('pubkey', '')
         text = cmd.get('text', '')
@@ -436,6 +446,9 @@ class CommandHandler:
                         f"DM to {contact_name}: {len(queue) - len(kept)} "
                         f"older '{replace}' reply(ies) dropped"
                     )
+                    for dropped in queue:
+                        if dropped.replace == replace:
+                            self._sync_header_failed(dropped)
                     queue.clear()
                     queue.extend(kept)
             queue.append(_DmDelivery(
@@ -445,6 +458,7 @@ class CommandHandler:
                 flood_after=cmd.get('flood_after', DM_FLOOD_AFTER),
                 flood_min_wait=cmd.get('flood_min_wait', DM_FLOOD_MIN_WAIT),
                 wait_factor=cmd.get('wait_factor', DM_WAIT_FACTOR),
+                sync_tag=cmd.get('sync_tag', '') or '',
             ))
             self._shared.add_message(Message.outgoing(text, None, sender_pubkey=pubkey))
             debug_print(
@@ -543,6 +557,10 @@ class CommandHandler:
                     f"({len(delivery.chunks)} part(s))"
                 )
                 queue.popleft()
+                if delivery.sync_tag and self._sync_sender is not None:
+                    self._sync_sender.on_header_delivered(
+                        delivery.pubkey, delivery.sync_tag,
+                    )
                 continue
             if delivery.attempt >= delivery.max_attempts:
                 debug_print(
@@ -551,8 +569,29 @@ class CommandHandler:
                     f"{delivery.attempt} attempt(s); remaining parts dropped"
                 )
                 queue.popleft()
+                self._sync_header_failed(delivery)
                 continue
             await self._send_dm_part(delivery)
+
+    def set_sync_sender(self, sender) -> None:
+        """Set the BBS X3 sync sender told about X3 header DMs (v1.28.0).
+
+        Args:
+            sender: Object with ``on_header_delivered(pubkey, tag)`` and
+                    ``on_header_failed(pubkey, tag)``
+                    (:class:`~meshcore_gui.ble.sync_sender.SyncSender`).
+        """
+        self._sync_sender = sender
+
+    def _sync_header_failed(self, delivery: _DmDelivery) -> None:
+        """Tell the sync sender that an X3 header DM will not be delivered.
+
+        Args:
+            delivery: DM that failed or was replaced; ignored when it is
+                      no X3 header.
+        """
+        if delivery.sync_tag and self._sync_sender is not None:
+            self._sync_sender.on_header_failed(delivery.pubkey, delivery.sync_tag)
 
     async def _send_dm_part(self, delivery: _DmDelivery) -> None:
         """Send the current part of *delivery* once and start waiting.
